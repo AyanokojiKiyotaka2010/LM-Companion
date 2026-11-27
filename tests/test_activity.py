@@ -1,18 +1,24 @@
 import sqlite3
-from datetime import datetime, timedelta, timezone
+from datetime import datetime, time, timedelta, timezone
 
 import pytest
 
 from lm_companion.database import (
     AccountRepository,
     ActivityRepository,
+    DailyTaskRepository,
+    EventRepository,
     connect_database,
     initialize_database,
 )
 from lm_companion.domain import (
     BankAvailability,
+    GatheringOption,
     calculate_completion,
     calculate_remaining,
+    gathering_efficiency,
+    rank_gathering_options,
+    reset_cycle_date,
     suggest_bank_allocations,
 )
 from lm_companion.models import (
@@ -20,6 +26,9 @@ from lm_companion.models import (
     AccountType,
     ActivityCreate,
     ActivityType,
+    DailyTaskCreate,
+    EventCreate,
+    GatheringDetails,
     ResourceBalanceUpdate,
     ResourceType,
 )
@@ -169,7 +178,7 @@ def test_database_initialization_is_safe_to_repeat(tmp_path):
     versions = connection.execute(
         "SELECT version FROM schema_migrations ORDER BY version"
     ).fetchall()
-    assert versions == [(2,)]
+    assert versions == [(3,)]
 
 
 def test_bank_allocation_respects_each_reserve_and_reports_shortfall():
@@ -198,3 +207,123 @@ def test_bank_allocation_returns_unfilled_amount():
 
     assert allocations[0].quantity == 20
     assert shortfall == 10
+
+
+def test_gathering_efficiency_and_resource_filtering():
+    options = [
+        GatheringOption(
+            1, "Wood march", ResourceType.WOOD, 4, 6000, 600, 1800, 600
+        ),
+        GatheringOption(
+            2, "Ore march", ResourceType.ORE, 4, 3000, 300, 900, 300
+        ),
+    ]
+
+    ranked = rank_gathering_options(options, ResourceType.WOOD)
+
+    assert [option.activity_id for option in ranked] == [1]
+    assert gathering_efficiency(6000, 3000) == 2
+
+
+def test_gathering_activity_requires_consistent_march_details(tmp_path):
+    connection = connect_database(tmp_path / "companion.sqlite")
+    initialize_database(connection)
+    account_id = AccountRepository(connection).create(
+        AccountCreate(name="Main", account_type=AccountType.MAIN)
+    )
+    repository = ActivityRepository(connection)
+    start = datetime(2026, 11, 27, 18, 0, tzinfo=timezone.utc)
+    details = GatheringDetails(
+        resource_type=ResourceType.WOOD,
+        tile_level=4,
+        expected_quantity=6000,
+        outbound_travel_seconds=600,
+        gathering_duration_seconds=1800,
+        return_travel_seconds=600,
+    )
+
+    activity_id = repository.create(
+        ActivityCreate(
+            account_id=account_id,
+            activity_type=ActivityType.GATHERING,
+            activity_name="Wood march",
+            start_time=start,
+            expected_duration_seconds=details.total_duration_seconds,
+            gathering_details=details,
+        )
+    )
+
+    assert repository.list_gathering_active()[0]["id"] == activity_id
+    with pytest.raises(ValueError, match="duration must equal"):
+        ActivityCreate(
+            account_id=account_id,
+            activity_type=ActivityType.GATHERING,
+            activity_name="Invalid march",
+            start_time=start,
+            expected_duration_seconds=3600,
+            gathering_details=details,
+        )
+
+
+def test_daily_task_completion_is_unique_per_reset_cycle(tmp_path):
+    connection = connect_database(tmp_path / "companion.sqlite")
+    initialize_database(connection)
+    account_id = AccountRepository(connection).create(
+        AccountCreate(name="Main", account_type=AccountType.MAIN)
+    )
+    repository = DailyTaskRepository(connection)
+    task_id = repository.create(
+        DailyTaskCreate(account_id=account_id, task_name="Daily quests")
+    )
+
+    assert repository.mark_completed(task_id, "2026-11-27") is True
+    assert repository.mark_completed(task_id, "2026-11-27") is False
+    assert repository.mark_completed(task_id, "2026-11-28") is True
+    task = repository.list_all()[0]
+    assert task["completion_date"] == "2026-11-28"
+
+
+def test_reset_cycle_uses_configured_reset_time():
+    before_reset = datetime(2026, 11, 27, 4, 59, tzinfo=timezone.utc)
+    after_reset = datetime(2026, 11, 27, 5, 1, tzinfo=timezone.utc)
+
+    assert (
+        reset_cycle_date(before_reset, time(5, 0), timezone.utc).isoformat()
+        == "2026-11-26"
+    )
+    assert (
+        reset_cycle_date(after_reset, time(5, 0), timezone.utc).isoformat()
+        == "2026-11-27"
+    )
+
+
+def test_event_times_are_stored_as_utc(tmp_path):
+    connection = connect_database(tmp_path / "companion.sqlite")
+    initialize_database(connection)
+    account_id = AccountRepository(connection).create(
+        AccountCreate(name="Main", account_type=AccountType.MAIN)
+    )
+    repository = EventRepository(connection)
+    repository.create(
+        EventCreate(
+            account_id=account_id,
+            event_name="Guild event",
+            start_time=datetime(2026, 11, 27, 18, 0, tzinfo=timezone.utc),
+            end_time=datetime(2026, 11, 27, 20, 0, tzinfo=timezone.utc),
+            free_attempt_confirmed=True,
+        )
+    )
+
+    event = repository.list_all()[0]
+    assert event["start_time"].endswith("+00:00")
+    assert event["free_attempt_confirmed"] == 1
+
+
+def test_event_rejects_end_before_start():
+    with pytest.raises(ValueError, match="end time must be after"):
+        EventCreate(
+            account_id=1,
+            event_name="Invalid event",
+            start_time=datetime(2026, 11, 27, 20, 0, tzinfo=timezone.utc),
+            end_time=datetime(2026, 11, 27, 19, 0, tzinfo=timezone.utc),
+        )

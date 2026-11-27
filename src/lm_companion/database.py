@@ -1,15 +1,17 @@
 import sqlite3
+from datetime import datetime, timezone
 from pathlib import Path
-from datetime import timezone
 
 from lm_companion.models import (
     AccountCreate,
     ActivityCreate,
+    DailyTaskCreate,
+    EventCreate,
     ResourceBalanceUpdate,
 )
 
 
-SCHEMA_VERSION = 2
+SCHEMA_VERSION = 3
 
 
 def connect_database(database_path: str | Path) -> sqlite3.Connection:
@@ -78,6 +80,51 @@ def initialize_database(connection: sqlite3.Connection) -> None:
             UNIQUE(account_id, resource_type)
         );
 
+        CREATE TABLE IF NOT EXISTS gathering_details (
+            activity_id INTEGER PRIMARY KEY REFERENCES activities(id),
+            resource_type TEXT NOT NULL,
+            tile_level INTEGER NOT NULL CHECK(tile_level BETWEEN 1 AND 5),
+            expected_quantity INTEGER NOT NULL CHECK(expected_quantity > 0),
+            outbound_travel_seconds INTEGER NOT NULL CHECK(outbound_travel_seconds > 0),
+            gathering_duration_seconds INTEGER NOT NULL CHECK(gathering_duration_seconds > 0),
+            return_travel_seconds INTEGER NOT NULL CHECK(return_travel_seconds > 0)
+        );
+
+        CREATE TABLE IF NOT EXISTS daily_tasks (
+            id INTEGER PRIMARY KEY,
+            account_id INTEGER NOT NULL REFERENCES accounts(id),
+            task_name TEXT NOT NULL,
+            reset_time TEXT NOT NULL DEFAULT '00:00',
+            is_enabled BOOLEAN NOT NULL DEFAULT 1,
+            created_at DATETIME NOT NULL DEFAULT CURRENT_TIMESTAMP,
+            updated_at DATETIME NOT NULL DEFAULT CURRENT_TIMESTAMP
+        );
+        CREATE INDEX IF NOT EXISTS idx_daily_tasks_account
+            ON daily_tasks(account_id, is_enabled);
+
+        CREATE TABLE IF NOT EXISTS daily_task_completions (
+            id INTEGER PRIMARY KEY,
+            task_id INTEGER NOT NULL REFERENCES daily_tasks(id),
+            completion_date DATE NOT NULL,
+            completed_at DATETIME NOT NULL,
+            UNIQUE(task_id, completion_date)
+        );
+
+        CREATE TABLE IF NOT EXISTS events (
+            id INTEGER PRIMARY KEY,
+            account_id INTEGER NOT NULL REFERENCES accounts(id),
+            event_name TEXT NOT NULL,
+            start_time DATETIME NOT NULL,
+            end_time DATETIME NOT NULL,
+            free_attempt_confirmed BOOLEAN NOT NULL DEFAULT 0,
+            notes TEXT,
+            created_at DATETIME NOT NULL DEFAULT CURRENT_TIMESTAMP,
+            updated_at DATETIME NOT NULL DEFAULT CURRENT_TIMESTAMP,
+            CHECK(end_time > start_time)
+        );
+        CREATE INDEX IF NOT EXISTS idx_events_start_end
+            ON events(start_time, end_time);
+
         """
     )
     connection.execute(
@@ -136,25 +183,45 @@ class ActivityRepository:
         expected_completion = calculate_completion(
             start_time, activity.expected_duration_seconds
         )
-        cursor = self.connection.execute(
-            """
-            INSERT INTO activities (
-                account_id, activity_type, activity_name, start_time,
-                expected_duration_seconds, expected_completion, status, notes
-            ) VALUES (?, ?, ?, ?, ?, ?, ?, ?)
-            """,
-            (
-                activity.account_id,
-                activity.activity_type.value,
-                activity.activity_name,
-                start_time.isoformat(),
-                activity.expected_duration_seconds,
-                expected_completion.isoformat(),
-                activity.status.value,
-                activity.notes,
-            ),
-        )
-        self.connection.commit()
+        with self.connection:
+            cursor = self.connection.execute(
+                """
+                INSERT INTO activities (
+                    account_id, activity_type, activity_name, start_time,
+                    expected_duration_seconds, expected_completion, status, notes
+                ) VALUES (?, ?, ?, ?, ?, ?, ?, ?)
+                """,
+                (
+                    activity.account_id,
+                    activity.activity_type.value,
+                    activity.activity_name,
+                    start_time.isoformat(),
+                    activity.expected_duration_seconds,
+                    expected_completion.isoformat(),
+                    activity.status.value,
+                    activity.notes,
+                ),
+            )
+            if activity.gathering_details is not None:
+                details = activity.gathering_details
+                self.connection.execute(
+                    """
+                    INSERT INTO gathering_details (
+                        activity_id, resource_type, tile_level, expected_quantity,
+                        outbound_travel_seconds, gathering_duration_seconds,
+                        return_travel_seconds
+                    ) VALUES (?, ?, ?, ?, ?, ?, ?)
+                    """,
+                    (
+                        cursor.lastrowid,
+                        details.resource_type.value,
+                        details.tile_level,
+                        details.expected_quantity,
+                        details.outbound_travel_seconds,
+                        details.gathering_duration_seconds,
+                        details.return_travel_seconds,
+                    ),
+                )
         return int(cursor.lastrowid)
 
     def list_active(self) -> list[sqlite3.Row]:
@@ -194,6 +261,118 @@ class ActivityRepository:
         if cursor.rowcount == 0:
             raise ValueError("Activity was not found or is no longer active")
         self.connection.commit()
+
+    def list_gathering_active(self) -> list[sqlite3.Row]:
+        self.connection.row_factory = sqlite3.Row
+        return self.connection.execute(
+            """
+            SELECT activities.*, accounts.name AS account_name,
+                gathering_details.resource_type, gathering_details.tile_level,
+                gathering_details.expected_quantity,
+                gathering_details.outbound_travel_seconds,
+                gathering_details.gathering_duration_seconds,
+                gathering_details.return_travel_seconds
+            FROM activities
+            JOIN accounts ON accounts.id = activities.account_id
+            JOIN gathering_details ON gathering_details.activity_id = activities.id
+            WHERE activities.activity_type = 'gathering'
+                AND activities.status = 'active'
+            ORDER BY activities.expected_completion
+            """
+        ).fetchall()
+
+
+class DailyTaskRepository:
+    def __init__(self, connection: sqlite3.Connection) -> None:
+        self.connection = connection
+
+    def create(self, task: DailyTaskCreate) -> int:
+        cursor = self.connection.execute(
+            """
+            INSERT INTO daily_tasks (account_id, task_name, reset_time)
+            VALUES (?, ?, ?)
+            """,
+            (
+                task.account_id,
+                task.task_name,
+                task.reset_time.strftime("%H:%M"),
+            ),
+        )
+        self.connection.commit()
+        return int(cursor.lastrowid)
+
+    def list_all(self, account_id: int | None = None) -> list[sqlite3.Row]:
+        self.connection.row_factory = sqlite3.Row
+        return self.connection.execute(
+            """
+            SELECT daily_tasks.*, accounts.name AS account_name,
+                latest_completion.completion_date,
+                latest_completion.completed_at
+            FROM daily_tasks
+            JOIN accounts ON accounts.id = daily_tasks.account_id
+            LEFT JOIN daily_task_completions AS latest_completion
+                ON latest_completion.id = (
+                    SELECT completion.id
+                    FROM daily_task_completions AS completion
+                    WHERE completion.task_id = daily_tasks.id
+                    ORDER BY completion.completion_date DESC, completion.id DESC
+                    LIMIT 1
+                )
+            WHERE daily_tasks.is_enabled = 1
+                AND (? IS NULL OR daily_tasks.account_id = ?)
+            ORDER BY accounts.name COLLATE NOCASE, daily_tasks.task_name COLLATE NOCASE
+            """,
+            (account_id, account_id),
+        ).fetchall()
+
+    def mark_completed(self, task_id: int, completion_date: str) -> bool:
+        completed_at = datetime.now(timezone.utc).isoformat()
+        cursor = self.connection.execute(
+            """
+            INSERT OR IGNORE INTO daily_task_completions (
+                task_id, completion_date, completed_at
+            ) VALUES (?, ?, ?)
+            """,
+            (task_id, completion_date, completed_at),
+        )
+        self.connection.commit()
+        return cursor.rowcount > 0
+
+
+class EventRepository:
+    def __init__(self, connection: sqlite3.Connection) -> None:
+        self.connection = connection
+
+    def create(self, event: EventCreate) -> int:
+        cursor = self.connection.execute(
+            """
+            INSERT INTO events (
+                account_id, event_name, start_time, end_time,
+                free_attempt_confirmed, notes
+            ) VALUES (?, ?, ?, ?, ?, ?)
+            """,
+            (
+                event.account_id,
+                event.event_name,
+                event.start_time.astimezone(timezone.utc).isoformat(),
+                event.end_time.astimezone(timezone.utc).isoformat(),
+                event.free_attempt_confirmed,
+                event.notes,
+            ),
+        )
+        self.connection.commit()
+        return int(cursor.lastrowid)
+
+    def list_all(self) -> list[sqlite3.Row]:
+        self.connection.row_factory = sqlite3.Row
+        return self.connection.execute(
+            """
+            SELECT events.*, accounts.name AS account_name
+            FROM events
+            JOIN accounts ON accounts.id = events.account_id
+            ORDER BY events.start_time
+            """
+        ).fetchall()
 
 
 class ResourceRepository:

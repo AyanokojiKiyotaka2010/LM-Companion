@@ -1,9 +1,9 @@
 import math
 import sqlite3
-from datetime import datetime, timezone
+from datetime import datetime, time, timezone
 from pathlib import Path
 
-from PySide6.QtCore import QDateTime, QTimer, Qt
+from PySide6.QtCore import QDateTime, QTime, QTimer, Qt
 from PySide6.QtGui import QCloseEvent
 from PySide6.QtWidgets import (
     QAbstractItemView,
@@ -24,6 +24,7 @@ from PySide6.QtWidgets import (
     QStackedWidget,
     QTableWidget,
     QTableWidgetItem,
+    QTimeEdit,
     QVBoxLayout,
     QWidget,
 )
@@ -32,17 +33,29 @@ from pydantic import ValidationError
 from lm_companion.database import (
     AccountRepository,
     ActivityRepository,
+    DailyTaskRepository,
+    EventRepository,
     ResourceRepository,
     connect_database,
     initialize_database,
 )
-from lm_companion.domain import calculate_remaining
-from lm_companion.domain import BankAvailability, suggest_bank_allocations
+from lm_companion.domain import (
+    BankAvailability,
+    GatheringOption,
+    calculate_remaining,
+    gathering_efficiency,
+    rank_gathering_options,
+    reset_cycle_date,
+    suggest_bank_allocations,
+)
 from lm_companion.models import (
     AccountCreate,
     AccountType,
     ActivityCreate,
     ActivityType,
+    DailyTaskCreate,
+    EventCreate,
+    GatheringDetails,
     ResourceBalanceUpdate,
     ResourceType,
 )
@@ -251,15 +264,49 @@ class ActivityDialog(QDialog):
         duration_layout = QHBoxLayout()
         duration_layout.addWidget(self.hours_input)
         duration_layout.addWidget(self.minutes_input)
+        duration_widget = QWidget()
+        duration_widget.setLayout(duration_layout)
+        self.duration_widget = duration_widget
         self.notes_input = QLineEdit()
         self.notes_input.setPlaceholderText("Optional")
+        self.duration_label = QLabel("Duration")
+        self.gathering_label = QLabel("March details")
         form.addRow("Account", self.account_input)
         form.addRow("Activity type", self.type_input)
         form.addRow("Name", self.name_input)
         form.addRow("Started", self.start_input)
-        form.addRow("Duration", duration_layout)
+        form.addRow(self.duration_label, duration_widget)
+        self.gathering_details_widget = QWidget()
+        gathering_form = QFormLayout(self.gathering_details_widget)
+        self.gather_resource_input = QComboBox()
+        for resource_type in ResourceType:
+            self.gather_resource_input.addItem(resource_type.value.title())
+        self.tile_level_input = QSpinBox()
+        self.tile_level_input.setRange(1, 5)
+        self.expected_quantity_input = QSpinBox()
+        self.expected_quantity_input.setRange(1, 2_000_000_000)
+        self.expected_quantity_input.setGroupSeparatorShown(True)
+        self.outbound_minutes_input = QSpinBox()
+        self.gathering_minutes_input = QSpinBox()
+        self.return_minutes_input = QSpinBox()
+        for minutes_input in (
+            self.outbound_minutes_input,
+            self.gathering_minutes_input,
+            self.return_minutes_input,
+        ):
+            minutes_input.setRange(1, 10080)
+            minutes_input.setSuffix(" min")
+        gathering_form.addRow("Resource", self.gather_resource_input)
+        gathering_form.addRow("Tile level", self.tile_level_input)
+        gathering_form.addRow("Expected yield", self.expected_quantity_input)
+        gathering_form.addRow("Outbound travel", self.outbound_minutes_input)
+        gathering_form.addRow("Gathering time", self.gathering_minutes_input)
+        gathering_form.addRow("Return travel", self.return_minutes_input)
+        form.addRow(self.gathering_label, self.gathering_details_widget)
         form.addRow("Notes", self.notes_input)
         layout.addLayout(form)
+        self.type_input.currentIndexChanged.connect(self._update_type_fields)
+        self._update_type_fields()
         buttons = QDialogButtonBox(
             QDialogButtonBox.StandardButton.Cancel | QDialogButtonBox.StandardButton.Save
         )
@@ -268,10 +315,23 @@ class ActivityDialog(QDialog):
         layout.addWidget(buttons)
 
     def activity(self) -> ActivityCreate:
-        duration = self.hours_input.value() * 3600 + self.minutes_input.value() * 60
+        activity_type = self.activity_types[self.type_input.currentIndex()]
+        gathering_details = None
+        if activity_type == ActivityType.GATHERING:
+            gathering_details = GatheringDetails(
+                resource_type=list(ResourceType)[self.gather_resource_input.currentIndex()],
+                tile_level=self.tile_level_input.value(),
+                expected_quantity=self.expected_quantity_input.value(),
+                outbound_travel_seconds=self.outbound_minutes_input.value() * 60,
+                gathering_duration_seconds=self.gathering_minutes_input.value() * 60,
+                return_travel_seconds=self.return_minutes_input.value() * 60,
+            )
+            duration = gathering_details.total_duration_seconds
+        else:
+            duration = self.hours_input.value() * 3600 + self.minutes_input.value() * 60
         return ActivityCreate(
             account_id=self.account_input.currentData(),
-            activity_type=self.activity_types[self.type_input.currentIndex()],
+            activity_type=activity_type,
             activity_name=self.name_input.text().strip(),
             start_time=datetime.fromtimestamp(
                 self.start_input.dateTime().toSecsSinceEpoch(),
@@ -279,7 +339,17 @@ class ActivityDialog(QDialog):
             ),
             expected_duration_seconds=duration,
             notes=self.notes_input.text().strip() or None,
+            gathering_details=gathering_details,
         )
+
+    def _update_type_fields(self, *_args: object) -> None:
+        is_gathering = (
+            self.activity_types[self.type_input.currentIndex()] == ActivityType.GATHERING
+        )
+        self.duration_label.setVisible(not is_gathering)
+        self.duration_widget.setVisible(not is_gathering)
+        self.gathering_label.setVisible(is_gathering)
+        self.gathering_details_widget.setVisible(is_gathering)
 
 
 class ResourceDialog(QDialog):
@@ -449,6 +519,94 @@ class AllocationDialog(QDialog):
         self.result.setText(summary)
 
 
+class DailyTaskDialog(QDialog):
+    def __init__(
+        self, accounts: list[sqlite3.Row], parent: QWidget | None = None
+    ) -> None:
+        super().__init__(parent)
+        self.setWindowTitle("Add daily task")
+        self.setMinimumWidth(390)
+        layout = QVBoxLayout(self)
+        form = QFormLayout()
+        self.account_input = QComboBox()
+        for account in accounts:
+            self.account_input.addItem(account["name"], account["id"])
+        self.name_input = QLineEdit()
+        self.name_input.setPlaceholderText("e.g. Complete daily quests")
+        self.reset_input = QTimeEdit(QTime(0, 0))
+        self.reset_input.setDisplayFormat("HH:mm")
+        form.addRow("Account", self.account_input)
+        form.addRow("Task", self.name_input)
+        form.addRow("Daily reset time", self.reset_input)
+        layout.addLayout(form)
+        buttons = QDialogButtonBox(
+            QDialogButtonBox.StandardButton.Cancel | QDialogButtonBox.StandardButton.Save
+        )
+        buttons.accepted.connect(self.accept)
+        buttons.rejected.connect(self.reject)
+        layout.addWidget(buttons)
+
+    def task(self) -> DailyTaskCreate:
+        reset = self.reset_input.time()
+        return DailyTaskCreate(
+            account_id=self.account_input.currentData(),
+            task_name=self.name_input.text().strip(),
+            reset_time=time(reset.hour(), reset.minute()),
+        )
+
+
+class EventDialog(QDialog):
+    def __init__(
+        self, accounts: list[sqlite3.Row], parent: QWidget | None = None
+    ) -> None:
+        super().__init__(parent)
+        self.setWindowTitle("Add event")
+        self.setMinimumWidth(430)
+        layout = QVBoxLayout(self)
+        form = QFormLayout()
+        self.account_input = QComboBox()
+        for account in accounts:
+            self.account_input.addItem(account["name"], account["id"])
+        self.name_input = QLineEdit()
+        self.name_input.setPlaceholderText("e.g. Labyrinth event")
+        self.start_input = QDateTimeEdit(QDateTime.currentDateTime())
+        self.start_input.setCalendarPopup(True)
+        self.start_input.setDisplayFormat("MMM d, yyyy  h:mm AP")
+        self.end_input = QDateTimeEdit(QDateTime.currentDateTime().addSecs(3600))
+        self.end_input.setCalendarPopup(True)
+        self.end_input.setDisplayFormat("MMM d, yyyy  h:mm AP")
+        self.free_attempt_input = QCheckBox("I confirmed a free attempt is available")
+        self.notes_input = QLineEdit()
+        self.notes_input.setPlaceholderText("Optional")
+        form.addRow("Account", self.account_input)
+        form.addRow("Event", self.name_input)
+        form.addRow("Starts", self.start_input)
+        form.addRow("Ends", self.end_input)
+        form.addRow("", self.free_attempt_input)
+        form.addRow("Notes", self.notes_input)
+        layout.addLayout(form)
+        buttons = QDialogButtonBox(
+            QDialogButtonBox.StandardButton.Cancel | QDialogButtonBox.StandardButton.Save
+        )
+        buttons.accepted.connect(self.accept)
+        buttons.rejected.connect(self.reject)
+        layout.addWidget(buttons)
+
+    def event(self) -> EventCreate:
+        return EventCreate(
+            account_id=self.account_input.currentData(),
+            event_name=self.name_input.text().strip(),
+            start_time=datetime.fromtimestamp(
+                self.start_input.dateTime().toSecsSinceEpoch(), tz=timezone.utc
+            ),
+            end_time=datetime.fromtimestamp(
+                self.end_input.dateTime().toSecsSinceEpoch(), tz=timezone.utc
+            ),
+            free_attempt_confirmed=self.free_attempt_input.isChecked(),
+            notes=self.notes_input.text().strip() or None,
+        )
+
+
 class MainWindow(QMainWindow):
     def __init__(self, database_path: Path | None = None) -> None:
         super().__init__()
@@ -460,6 +618,8 @@ class MainWindow(QMainWindow):
         self.account_repository = AccountRepository(self.connection)
         self.activity_repository = ActivityRepository(self.connection)
         self.resource_repository = ResourceRepository(self.connection)
+        self.daily_task_repository = DailyTaskRepository(self.connection)
+        self.event_repository = EventRepository(self.connection)
         self._build_shell()
         self.statusBar().showMessage("Offline mode  ·  Your data is stored locally")
         self.refresh_timer = QTimer(self)
@@ -486,7 +646,14 @@ class MainWindow(QMainWindow):
         side_layout.addWidget(brand)
         self.nav_buttons: list[QPushButton] = []
         for index, label in enumerate(
-            ["Dashboard", "Activity timeline", "Accounts", "Resources"]
+            [
+                "Dashboard",
+                "Activity timeline",
+                "Accounts",
+                "Resources",
+                "Gathering",
+                "Daily & events",
+            ]
         ):
             button = QPushButton(label)
             button.setObjectName("navButton")
@@ -519,21 +686,31 @@ class MainWindow(QMainWindow):
         self.add_resource_button.clicked.connect(self.update_resource_balance)
         self.plan_allocation_button = QPushButton("Plan allocation")
         self.plan_allocation_button.clicked.connect(self.plan_resource_allocation)
+        self.add_task_button = QPushButton("＋  Add task")
+        self.add_task_button.clicked.connect(self.add_daily_task)
+        self.add_event_button = QPushButton("＋  Add event")
+        self.add_event_button.clicked.connect(self.add_event)
         topbar.addWidget(self.add_activity_button)
         topbar.addWidget(self.add_account_button)
         topbar.addWidget(self.add_resource_button)
         topbar.addWidget(self.plan_allocation_button)
+        topbar.addWidget(self.add_task_button)
+        topbar.addWidget(self.add_event_button)
         content_layout.addLayout(topbar)
         self.pages = QStackedWidget()
         self.pages.addWidget(self._build_dashboard_page())
         self.pages.addWidget(self._build_timeline_page())
         self.pages.addWidget(self._build_accounts_page())
         self.pages.addWidget(self._build_resources_page())
+        self.pages.addWidget(self._build_gathering_page())
+        self.pages.addWidget(self._build_schedule_page())
         content_layout.addWidget(self.pages, 1)
         root_layout.addWidget(content, 1)
         self.add_activity_button.setEnabled(False)
         self.add_resource_button.setEnabled(False)
         self.plan_allocation_button.setEnabled(False)
+        self.add_task_button.setVisible(False)
+        self.add_event_button.setVisible(False)
 
     def _build_dashboard_page(self) -> QWidget:
         page = QWidget()
@@ -666,6 +843,123 @@ class MainWindow(QMainWindow):
         layout.addWidget(panel, 1)
         return page
 
+    def _build_gathering_page(self) -> QWidget:
+        page = QWidget()
+        layout = QVBoxLayout(page)
+        layout.setContentsMargins(0, 0, 0, 0)
+        header = QHBoxLayout()
+        description = QLabel(
+            "Compare recorded marches by estimated resources gathered per hour."
+        )
+        description.setObjectName("pageSubtitle")
+        header.addWidget(description)
+        header.addStretch()
+        self.gathering_filter = QComboBox()
+        self.gathering_filter.addItem("All resources", None)
+        for resource_type in ResourceType:
+            self.gathering_filter.addItem(resource_type.value.title(), resource_type.value)
+        self.gathering_filter.currentIndexChanged.connect(self.refresh)
+        header.addWidget(self.gathering_filter)
+        layout.addLayout(header)
+        panel = QFrame()
+        panel.setObjectName("panel")
+        panel_layout = QVBoxLayout(panel)
+        panel_layout.setContentsMargins(14, 14, 14, 14)
+        self.gathering_table = QTableWidget(0, 8)
+        self.gathering_table.setHorizontalHeaderLabels(
+            [
+                "March",
+                "Account",
+                "Resource",
+                "Tile",
+                "Expected yield",
+                "Total time",
+                "Efficiency / hour",
+                "Return",
+            ]
+        )
+        self._configure_table(self.gathering_table)
+        self.gathering_table.horizontalHeader().setStretchLastSection(True)
+        self.gathering_empty = self._empty_state(
+            "No active gathering marches",
+            "Add a gathering activity with its travel, gather, and yield details to compare marches.",
+        )
+        panel_layout.addWidget(self.gathering_empty)
+        panel_layout.addWidget(self.gathering_table)
+        layout.addWidget(panel, 1)
+        return page
+
+    def _build_schedule_page(self) -> QWidget:
+        page = QWidget()
+        layout = QVBoxLayout(page)
+        layout.setContentsMargins(0, 0, 0, 0)
+        header = QHBoxLayout()
+        description = QLabel(
+            "Track manually configured recurring tasks and event windows for each account."
+        )
+        description.setObjectName("pageSubtitle")
+        header.addWidget(description)
+        header.addStretch()
+        self.schedule_account_filter = QComboBox()
+        self.schedule_account_filter.addItem("All accounts", None)
+        self.schedule_account_filter.currentIndexChanged.connect(self.refresh)
+        header.addWidget(self.schedule_account_filter)
+        layout.addLayout(header)
+
+        task_panel = QFrame()
+        task_panel.setObjectName("panel")
+        task_layout = QVBoxLayout(task_panel)
+        task_layout.setContentsMargins(14, 12, 14, 14)
+        task_header = QHBoxLayout()
+        task_title = QLabel("Daily tasks")
+        task_title.setStyleSheet("font-size: 13pt; font-weight: 700;")
+        task_header.addWidget(task_title)
+        task_header.addStretch()
+        self.complete_task_button = QPushButton("Mark complete")
+        self.complete_task_button.clicked.connect(self.mark_selected_task_complete)
+        task_header.addWidget(self.complete_task_button)
+        task_layout.addLayout(task_header)
+        self.daily_tasks_table = QTableWidget(0, 4)
+        self.daily_tasks_table.setHorizontalHeaderLabels(
+            ["Task", "Account", "Reset time", "Today's status"]
+        )
+        self._configure_table(self.daily_tasks_table)
+        self.daily_tasks_table.setMinimumHeight(190)
+        self.daily_tasks_table.horizontalHeader().setStretchLastSection(True)
+        self.daily_tasks_empty = self._empty_state(
+            "No daily tasks yet", "Add recurring tasks with an account-specific reset time."
+        )
+        self.daily_tasks_empty.setMinimumHeight(90)
+        task_layout.addWidget(self.daily_tasks_empty)
+        task_layout.addWidget(self.daily_tasks_table)
+        layout.addWidget(task_panel, 1)
+
+        event_panel = QFrame()
+        event_panel.setObjectName("panel")
+        event_layout = QVBoxLayout(event_panel)
+        event_layout.setContentsMargins(14, 12, 14, 14)
+        event_header = QHBoxLayout()
+        event_title = QLabel("Events")
+        event_title.setStyleSheet("font-size: 13pt; font-weight: 700;")
+        event_header.addWidget(event_title)
+        event_header.addStretch()
+        event_layout.addLayout(event_header)
+        self.events_table = QTableWidget(0, 6)
+        self.events_table.setHorizontalHeaderLabels(
+            ["Event", "Account", "Starts", "Ends", "Status", "Free attempt"]
+        )
+        self._configure_table(self.events_table)
+        self.events_table.setMinimumHeight(190)
+        self.events_table.horizontalHeader().setStretchLastSection(True)
+        self.events_empty = self._empty_state(
+            "No events scheduled", "Add an event to keep its start and end times visible."
+        )
+        self.events_empty.setMinimumHeight(90)
+        event_layout.addWidget(self.events_empty)
+        event_layout.addWidget(self.events_table)
+        layout.addWidget(event_panel, 1)
+        return page
+
     def _make_activity_table(self) -> QTableWidget:
         table = QTableWidget(0, 5)
         table.setHorizontalHeaderLabels(
@@ -696,16 +990,25 @@ class MainWindow(QMainWindow):
 
     def show_page(self, index: int) -> None:
         self.pages.setCurrentIndex(index)
-        titles = ["Dashboard", "Activity timeline", "Accounts", "Resources"]
+        titles = [
+            "Dashboard",
+            "Activity timeline",
+            "Accounts",
+            "Resources",
+            "Gathering",
+            "Daily & events",
+        ]
         self.page_title.setText(titles[index])
         for button_index, button in enumerate(self.nav_buttons):
             button.setProperty("active", button_index == index)
             button.style().unpolish(button)
             button.style().polish(button)
-        self.add_activity_button.setVisible(index in (0, 1))
+        self.add_activity_button.setVisible(index in (0, 1, 4))
         self.add_account_button.setVisible(index == 2 or not self.account_repository.list_all())
         self.add_resource_button.setVisible(index == 3)
         self.plan_allocation_button.setVisible(index == 3)
+        self.add_task_button.setVisible(index == 5)
+        self.add_event_button.setVisible(index == 5)
         self.refresh()
 
     def refresh(self, *_args: object) -> None:
@@ -747,12 +1050,30 @@ class MainWindow(QMainWindow):
         self.accounts_empty.setVisible(not accounts)
         self.accounts_table.setVisible(bool(accounts))
         self._refresh_resource_filter(accounts)
+        self._refresh_schedule_account_filter(accounts)
         self.add_activity_button.setEnabled(bool(accounts))
         self.add_resource_button.setEnabled(bool(accounts))
         self.plan_allocation_button.setEnabled(
             any(account["account_type"] != AccountType.RESOURCE_BANK.value for account in accounts)
         )
         self.complete_button.setEnabled(self.pages.currentIndex() == 1)
+        self.complete_task_button.setEnabled(self.pages.currentIndex() == 5)
+        gathering_resource_value = self.gathering_filter.currentData()
+        self._populate_gathering_table(
+            self.activity_repository.list_gathering_active(),
+            ResourceType(gathering_resource_value) if gathering_resource_value else None,
+        )
+        selected_schedule_account = self.schedule_account_filter.currentData()
+        task_rows = self.daily_task_repository.list_all(selected_schedule_account)
+        self._populate_daily_tasks(task_rows, now)
+        event_rows = self.event_repository.list_all()
+        if selected_schedule_account is not None:
+            event_rows = [
+                event
+                for event in event_rows
+                if event["account_id"] == selected_schedule_account
+            ]
+        self._populate_events(event_rows, now)
         if not accounts:
             self.dashboard_table.setRowCount(0)
             self.resources_table.setRowCount(0)
@@ -778,6 +1099,18 @@ class MainWindow(QMainWindow):
                 )
                 self.resources_empty.show()
                 self.resources_table.hide()
+
+    def _refresh_schedule_account_filter(self, accounts: list[sqlite3.Row]) -> None:
+        selected_id = self.schedule_account_filter.currentData()
+        self.schedule_account_filter.blockSignals(True)
+        self.schedule_account_filter.clear()
+        self.schedule_account_filter.addItem("All accounts", None)
+        for account in accounts:
+            self.schedule_account_filter.addItem(account["name"], account["id"])
+        selected_index = self.schedule_account_filter.findData(selected_id)
+        if selected_index >= 0:
+            self.schedule_account_filter.setCurrentIndex(selected_index)
+        self.schedule_account_filter.blockSignals(False)
 
     def _refresh_resource_filter(self, accounts: list[sqlite3.Row]) -> None:
         selected_id = self.resource_filter.currentData()
@@ -858,6 +1191,106 @@ class MainWindow(QMainWindow):
                 self.accounts_table.setItem(row_index, column, QTableWidgetItem(value))
         self.accounts_table.resizeColumnsToContents()
 
+    def _populate_gathering_table(
+        self,
+        marches: list[sqlite3.Row],
+        required_resource: ResourceType | None,
+    ) -> None:
+        options = [
+            GatheringOption(
+                activity_id=march["id"],
+                activity_name=march["activity_name"],
+                resource_type=ResourceType(march["resource_type"]),
+                tile_level=march["tile_level"],
+                expected_quantity=march["expected_quantity"],
+                outbound_travel_seconds=march["outbound_travel_seconds"],
+                gathering_duration_seconds=march["gathering_duration_seconds"],
+                return_travel_seconds=march["return_travel_seconds"],
+            )
+            for march in marches
+        ]
+        ranked = rank_gathering_options(options, required_resource)
+        self.gathering_table.setRowCount(len(ranked))
+        by_id = {march["id"]: march for march in marches}
+        for row_index, option in enumerate(ranked):
+            march = by_id[option.activity_id]
+            completion = datetime.fromisoformat(march["expected_completion"])
+            values = [
+                option.activity_name,
+                march["account_name"],
+                option.resource_type.value.title(),
+                str(option.tile_level),
+                f"{option.expected_quantity:,}",
+                self._format_duration(option.total_duration_seconds),
+                f"{gathering_efficiency(option.expected_quantity, option.total_duration_seconds) * 3600:,.0f}",
+                completion.astimezone().strftime("%b %d, %I:%M %p"),
+            ]
+            for column, value in enumerate(values):
+                self.gathering_table.setItem(
+                    row_index, column, QTableWidgetItem(value)
+                )
+        self.gathering_empty.setVisible(not ranked)
+        self.gathering_table.setVisible(bool(ranked))
+        self.gathering_table.resizeColumnsToContents()
+
+    def _populate_daily_tasks(
+        self,
+        tasks: list[sqlite3.Row],
+        now: datetime,
+    ) -> None:
+        self.daily_tasks_table.setRowCount(len(tasks))
+        local_now = now.astimezone()
+        for row_index, task in enumerate(tasks):
+            cycle_date = reset_cycle_date(
+                local_now,
+                time.fromisoformat(task["reset_time"]),
+            ).isoformat()
+            completed = task["completion_date"] == cycle_date
+            values = [
+                task["task_name"],
+                task["account_name"],
+                task["reset_time"],
+                "Done" if completed else "Pending",
+            ]
+            for column, value in enumerate(values):
+                item = QTableWidgetItem(value)
+                if column == 0:
+                    item.setData(Qt.ItemDataRole.UserRole, task["id"])
+                    item.setData(Qt.ItemDataRole.UserRole + 1, cycle_date)
+                if column == 3 and not completed:
+                    item.setForeground(Qt.GlobalColor.darkRed)
+                self.daily_tasks_table.setItem(row_index, column, item)
+        self.daily_tasks_empty.setVisible(not tasks)
+        self.daily_tasks_table.setVisible(bool(tasks))
+        self.daily_tasks_table.resizeColumnsToContents()
+
+    def _populate_events(self, events: list[sqlite3.Row], now: datetime) -> None:
+        self.events_table.setRowCount(len(events))
+        for row_index, event in enumerate(events):
+            starts = datetime.fromisoformat(event["start_time"])
+            ends = datetime.fromisoformat(event["end_time"])
+            if now < starts:
+                status = "Upcoming"
+            elif now < ends:
+                status = "In progress"
+            else:
+                status = "Ended"
+            values = [
+                event["event_name"],
+                event["account_name"],
+                starts.astimezone().strftime("%b %d, %I:%M %p"),
+                ends.astimezone().strftime("%b %d, %I:%M %p"),
+                status,
+                "Confirmed" if event["free_attempt_confirmed"] else "Not confirmed",
+            ]
+            for column, value in enumerate(values):
+                self.events_table.setItem(
+                    row_index, column, QTableWidgetItem(value)
+                )
+        self.events_empty.setVisible(not events)
+        self.events_table.setVisible(bool(events))
+        self.events_table.resizeColumnsToContents()
+
     @staticmethod
     def _format_duration(seconds: float) -> str:
         total_minutes = max(0, math.ceil(seconds / 60))
@@ -935,6 +1368,40 @@ class MainWindow(QMainWindow):
         dialog = AllocationDialog(accounts, self.resource_repository, self)
         dialog.exec()
 
+    def add_daily_task(self) -> None:
+        accounts = self.account_repository.list_all()
+        if not accounts:
+            QMessageBox.information(
+                self, "Add an account first", "Create an account before adding daily tasks."
+            )
+            return
+        dialog = DailyTaskDialog(accounts, self)
+        if dialog.exec() != QDialog.DialogCode.Accepted:
+            return
+        try:
+            task = dialog.task()
+            self.daily_task_repository.create(task)
+            self.refresh()
+        except (ValidationError, sqlite3.Error, ValueError) as error:
+            QMessageBox.warning(self, "Couldn't add daily task", str(error))
+
+    def add_event(self) -> None:
+        accounts = self.account_repository.list_all()
+        if not accounts:
+            QMessageBox.information(
+                self, "Add an account first", "Create an account before scheduling events."
+            )
+            return
+        dialog = EventDialog(accounts, self)
+        if dialog.exec() != QDialog.DialogCode.Accepted:
+            return
+        try:
+            event = dialog.event()
+            self.event_repository.create(event)
+            self.refresh()
+        except (ValidationError, sqlite3.Error, ValueError) as error:
+            QMessageBox.warning(self, "Couldn't add event", str(error))
+
     def mark_selected_complete(self) -> None:
         selected = self.timeline_table.selectedItems()
         if not selected:
@@ -948,6 +1415,26 @@ class MainWindow(QMainWindow):
             self.refresh()
         except (ValueError, sqlite3.Error) as error:
             QMessageBox.warning(self, "Couldn't update activity", str(error))
+
+    def mark_selected_task_complete(self) -> None:
+        selected = self.daily_tasks_table.selectedItems()
+        if not selected:
+            QMessageBox.information(
+                self, "Select a task", "Choose a daily task to mark complete."
+            )
+            return
+        first_cell = self.daily_tasks_table.item(selected[0].row(), 0)
+        task_id = first_cell.data(Qt.ItemDataRole.UserRole)
+        cycle_date = first_cell.data(Qt.ItemDataRole.UserRole + 1)
+        try:
+            changed = self.daily_task_repository.mark_completed(task_id, cycle_date)
+            if not changed:
+                QMessageBox.information(
+                    self, "Already complete", "This task is already completed for this reset cycle."
+                )
+            self.refresh()
+        except (sqlite3.Error, ValueError) as error:
+            QMessageBox.warning(self, "Couldn't update task", str(error))
 
     def closeEvent(self, event: QCloseEvent) -> None:
         self.refresh_timer.stop()
