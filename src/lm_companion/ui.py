@@ -1,5 +1,6 @@
 import math
 import sqlite3
+import subprocess
 from datetime import datetime, time, timezone
 from pathlib import Path
 
@@ -12,6 +13,7 @@ from PySide6.QtWidgets import (
     QDateTimeEdit,
     QDialog,
     QDialogButtonBox,
+    QFileDialog,
     QFormLayout,
     QFrame,
     QHBoxLayout,
@@ -20,14 +22,18 @@ from PySide6.QtWidgets import (
     QMainWindow,
     QMessageBox,
     QPushButton,
+    QScrollArea,
     QSpinBox,
     QStackedWidget,
+    QStyle,
     QTableWidget,
     QTableWidgetItem,
+    QSystemTrayIcon,
     QTimeEdit,
     QVBoxLayout,
     QWidget,
 )
+from lm_companion.notifications import WindowsTaskScheduler
 from pydantic import ValidationError
 
 from lm_companion.database import (
@@ -35,9 +41,12 @@ from lm_companion.database import (
     ActivityRepository,
     DailyTaskRepository,
     EventRepository,
+    NotificationRepository,
     ResourceRepository,
+    backup_database,
     connect_database,
     initialize_database,
+    restore_database,
 )
 from lm_companion.domain import (
     BankAvailability,
@@ -233,9 +242,102 @@ class AccountDialog(QDialog):
         )
 
 
+class AccountDetailsDialog(QDialog):
+    def __init__(
+        self,
+        account: sqlite3.Row,
+        resources: list[sqlite3.Row],
+        activities: list[sqlite3.Row],
+        daily_tasks: list[sqlite3.Row],
+        events: list[sqlite3.Row],
+        parent: QWidget | None = None,
+    ) -> None:
+        super().__init__(parent)
+        self.setWindowTitle(f"{account['name']} — Account details")
+        self.setMinimumSize(520, 600)
+        layout = QVBoxLayout(self)
+        title = QLabel(account["name"])
+        title.setTextFormat(Qt.TextFormat.PlainText)
+        title.setStyleSheet("font-size: 19pt; font-weight: 700;")
+        layout.addWidget(title)
+
+        content = QWidget()
+        content_layout = QVBoxLayout(content)
+        info = QFormLayout()
+        details = [
+            ("Account type", ACCOUNT_LABELS.get(AccountType(account["account_type"]), "Custom")),
+            ("Kingdom", account["kingdom"] or "—"),
+            ("Player ID", account["player_id"] or "—"),
+            ("Linked to", account["parent_name"] or "—"),
+            ("Primary", "Yes" if account["is_primary"] else "No"),
+        ]
+        for label, value in details:
+            cell = QLabel(value)
+            cell.setTextFormat(Qt.TextFormat.PlainText)
+            info.addRow(label, cell)
+        content_layout.addLayout(info)
+
+        now = datetime.now(timezone.utc).astimezone()
+        activity_lines = []
+        for activity in activities:
+            completion = datetime.fromisoformat(
+                activity["expected_completion"]
+            ).astimezone()
+            activity_lines.append(
+                f"{activity['activity_name']} — {completion.strftime('%b %d, %I:%M %p')}"
+            )
+        resource_lines = [
+            f"{resource['resource_type'].title()}: {resource['quantity']:,} "
+            f"(reserve {resource['reserve_quantity']:,})"
+            for resource in resources
+        ]
+        task_lines = []
+        for task in daily_tasks:
+            cycle_date = reset_cycle_date(
+                now, time.fromisoformat(task["reset_time"])
+            ).isoformat()
+            status = "Done" if task["completion_date"] == cycle_date else "Pending"
+            task_lines.append(
+                f"{task['task_name']} — {status} (resets {task['reset_time']})"
+            )
+        event_lines = []
+        for event in events:
+            starts = datetime.fromisoformat(event["start_time"]).astimezone()
+            event_lines.append(
+                f"{event['event_name']} — {starts.strftime('%b %d, %I:%M %p')}"
+            )
+        self._add_section(content_layout, "Active timers", activity_lines)
+        self._add_section(content_layout, "Resources", resource_lines)
+        self._add_section(content_layout, "Daily tasks", task_lines)
+        self._add_section(content_layout, "Events", event_lines)
+        content_layout.addStretch()
+        scroll = QScrollArea()
+        scroll.setWidgetResizable(True)
+        scroll.setWidget(content)
+        layout.addWidget(scroll, 1)
+        buttons = QDialogButtonBox(QDialogButtonBox.StandardButton.Close)
+        buttons.rejected.connect(self.reject)
+        layout.addWidget(buttons)
+
+    @staticmethod
+    def _add_section(layout: QVBoxLayout, title: str, values: list[str]) -> None:
+        text = f"{title}\n" + ("\n".join(values) if values else "None")
+        label = QLabel(text)
+        label.setTextFormat(Qt.TextFormat.PlainText)
+        label.setWordWrap(True)
+        label.setStyleSheet(
+            f"background: white; border: 1px solid {COLORS['border']}; "
+            "border-radius: 8px; padding: 10px;"
+        )
+        layout.addWidget(label)
+
+
 class ActivityDialog(QDialog):
     def __init__(
-        self, accounts: list[sqlite3.Row], parent: QWidget | None = None
+        self,
+        accounts: list[sqlite3.Row],
+        parent: QWidget | None = None,
+        existing_activity: sqlite3.Row | None = None,
     ) -> None:
         super().__init__(parent)
         self.setWindowTitle("Add activity")
@@ -305,6 +407,44 @@ class ActivityDialog(QDialog):
         form.addRow(self.gathering_label, self.gathering_details_widget)
         form.addRow("Notes", self.notes_input)
         layout.addLayout(form)
+        if existing_activity is not None:
+            self.name_input.setText(existing_activity["activity_name"])
+            self.account_input.setCurrentIndex(
+                self.account_input.findData(existing_activity["account_id"])
+            )
+            self.type_input.setCurrentIndex(
+                self.activity_types.index(
+                    ActivityType(existing_activity["activity_type"])
+                )
+            )
+            start_time = datetime.fromisoformat(existing_activity["start_time"])
+            self.start_input.setDateTime(
+                QDateTime.fromSecsSinceEpoch(int(start_time.timestamp()))
+            )
+            self.notes_input.setText(existing_activity["notes"] or "")
+            if existing_activity["activity_type"] == ActivityType.GATHERING.value:
+                self.gather_resource_input.setCurrentIndex(
+                    list(ResourceType).index(
+                        ResourceType(existing_activity["resource_type"])
+                    )
+                )
+                self.tile_level_input.setValue(existing_activity["tile_level"])
+                self.expected_quantity_input.setValue(
+                    existing_activity["expected_quantity"]
+                )
+                self.outbound_minutes_input.setValue(
+                    max(1, round(existing_activity["outbound_travel_seconds"] / 60))
+                )
+                self.gathering_minutes_input.setValue(
+                    max(1, round(existing_activity["gathering_duration_seconds"] / 60))
+                )
+                self.return_minutes_input.setValue(
+                    max(1, round(existing_activity["return_travel_seconds"] / 60))
+                )
+            else:
+                duration = existing_activity["expected_duration_seconds"]
+                self.hours_input.setValue(duration // 3600)
+                self.minutes_input.setValue((duration % 3600) // 60)
         self.type_input.currentIndexChanged.connect(self._update_type_fields)
         self._update_type_fields()
         buttons = QDialogButtonBox(
@@ -613,20 +753,48 @@ class MainWindow(QMainWindow):
         self.setWindowTitle("Lords Mobile Companion")
         self.resize(1240, 800)
         self.setMinimumSize(980, 650)
-        self.connection = connect_database(database_path or application_database_path())
+        self.database_path = database_path or application_database_path()
+        self.connection = connect_database(self.database_path)
         initialize_database(self.connection)
+        compact_setting = self.connection.execute(
+            "SELECT value FROM settings WHERE key = 'compact_mode'"
+        ).fetchone()
+        self.compact_mode = compact_setting is not None and compact_setting[0] == "1"
         self.account_repository = AccountRepository(self.connection)
         self.activity_repository = ActivityRepository(self.connection)
         self.resource_repository = ResourceRepository(self.connection)
         self.daily_task_repository = DailyTaskRepository(self.connection)
         self.event_repository = EventRepository(self.connection)
+        self.notification_repository = NotificationRepository(self.connection)
+        self.task_scheduler = WindowsTaskScheduler(self.database_path)
         self._build_shell()
+        self._apply_compact_mode()
         self.statusBar().showMessage("Offline mode  ·  Your data is stored locally")
+        self.notification_timer = QTimer(self)
+        self.notification_timer.setSingleShot(True)
+        self.notification_timer.timeout.connect(self.deliver_due_notifications)
+        self.tray_icon = QSystemTrayIcon(self)
+        self.tray_icon.setIcon(
+            self.style().standardIcon(QStyle.StandardPixmap.SP_MessageBoxInformation)
+        )
+        self.tray_icon.setToolTip("Lords Mobile Companion")
+        self.tray_icon.messageClicked.connect(lambda: self.show_page(7))
+        if QSystemTrayIcon.isSystemTrayAvailable():
+            self.tray_icon.show()
         self.refresh_timer = QTimer(self)
         self.refresh_timer.setInterval(60_000)
         self.refresh_timer.timeout.connect(self.refresh)
         self.refresh_timer.start()
         self.show_page(0)
+        self._update_notification_schedule()
+        if self._background_notifications_enabled():
+            try:
+                self._sync_task_scheduler()
+            except (OSError, RuntimeError, subprocess.TimeoutExpired) as error:
+                self.statusBar().showMessage(
+                    f"Background notifications unavailable: {error}",
+                    15000,
+                )
 
     def _build_shell(self) -> None:
         root = QWidget()
@@ -653,6 +821,8 @@ class MainWindow(QMainWindow):
                 "Resources",
                 "Gathering",
                 "Daily & events",
+                "Data & backups",
+                "Notifications",
             ]
         ):
             button = QPushButton(label)
@@ -670,6 +840,7 @@ class MainWindow(QMainWindow):
         content = QWidget()
         content.setStyleSheet(f"background-color: {COLORS['background']};")
         content_layout = QVBoxLayout(content)
+        self.content_layout = content_layout
         content_layout.setContentsMargins(32, 24, 32, 28)
         content_layout.setSpacing(18)
         topbar = QHBoxLayout()
@@ -704,6 +875,8 @@ class MainWindow(QMainWindow):
         self.pages.addWidget(self._build_resources_page())
         self.pages.addWidget(self._build_gathering_page())
         self.pages.addWidget(self._build_schedule_page())
+        self.pages.addWidget(self._build_data_page())
+        self.pages.addWidget(self._build_notifications_page())
         content_layout.addWidget(self.pages, 1)
         root_layout.addWidget(content, 1)
         self.add_activity_button.setEnabled(False)
@@ -765,9 +938,28 @@ class MainWindow(QMainWindow):
         self.account_filter.addItem("All accounts", None)
         self.account_filter.currentIndexChanged.connect(self.refresh)
         header.addWidget(self.account_filter)
+        self.activity_status_filter = QComboBox()
+        self.activity_status_filter.addItem("Active", "active")
+        self.activity_status_filter.addItem("History", "history")
+        self.activity_status_filter.currentIndexChanged.connect(self.refresh)
+        header.addWidget(self.activity_status_filter)
+        self.activity_type_filter = QComboBox()
+        self.activity_type_filter.addItem("All types", None)
+        for activity_type in ActivityType:
+            self.activity_type_filter.addItem(
+                ACTIVITY_LABELS[activity_type], activity_type.value
+            )
+        self.activity_type_filter.currentIndexChanged.connect(self.refresh)
+        header.addWidget(self.activity_type_filter)
         self.complete_button = QPushButton("Mark complete")
         self.complete_button.clicked.connect(self.mark_selected_complete)
         header.addWidget(self.complete_button)
+        self.edit_activity_button = QPushButton("Edit timer")
+        self.edit_activity_button.clicked.connect(self.edit_selected_activity)
+        header.addWidget(self.edit_activity_button)
+        self.cancel_activity_button = QPushButton("Cancel timer")
+        self.cancel_activity_button.clicked.connect(self.cancel_selected_activity)
+        header.addWidget(self.cancel_activity_button)
         layout.addLayout(header)
         panel = QFrame()
         panel.setObjectName("panel")
@@ -794,12 +986,26 @@ class MainWindow(QMainWindow):
         panel.setObjectName("panel")
         panel_layout = QVBoxLayout(panel)
         panel_layout.setContentsMargins(14, 14, 14, 14)
+        self.view_account_button = QPushButton("View selected account")
+        self.view_account_button.setEnabled(False)
+        self.view_account_button.clicked.connect(self.view_selected_account)
+        panel_layout.addWidget(
+            self.view_account_button, alignment=Qt.AlignmentFlag.AlignLeft
+        )
         self.accounts_table = QTableWidget(0, 5)
         self.accounts_table.setHorizontalHeaderLabels(
             ["Account", "Type", "Kingdom", "Player ID", "Linked to"]
         )
         self._configure_table(self.accounts_table)
         self.accounts_table.horizontalHeader().setStretchLastSection(True)
+        self.accounts_table.itemSelectionChanged.connect(
+            lambda: self.view_account_button.setEnabled(
+                bool(self.accounts_table.selectedItems())
+            )
+        )
+        self.accounts_table.itemDoubleClicked.connect(
+            lambda _item: self.view_selected_account()
+        )
         self.accounts_empty = self._empty_state(
             "No accounts yet",
             "Add your main account or a resource bank to get started.",
@@ -960,10 +1166,108 @@ class MainWindow(QMainWindow):
         layout.addWidget(event_panel, 1)
         return page
 
+    def _build_data_page(self) -> QWidget:
+        page = QWidget()
+        layout = QVBoxLayout(page)
+        layout.setContentsMargins(0, 0, 0, 0)
+        description = QLabel(
+            "Create a local database backup or restore a previously saved companion database."
+        )
+        description.setObjectName("pageSubtitle")
+        layout.addWidget(description)
+        panel = QFrame()
+        panel.setObjectName("panel")
+        panel_layout = QVBoxLayout(panel)
+        panel_layout.setContentsMargins(24, 22, 24, 24)
+        panel_layout.setSpacing(14)
+        title = QLabel("Local data")
+        title.setStyleSheet("font-size: 15pt; font-weight: 700;")
+        panel_layout.addWidget(title)
+        self.database_location_label = QLabel(str(self.database_path))
+        self.database_location_label.setTextInteractionFlags(
+            Qt.TextInteractionFlag.TextSelectableByMouse
+        )
+        self.database_location_label.setWordWrap(True)
+        self.database_location_label.setStyleSheet(f"color: {COLORS['muted']};")
+        panel_layout.addWidget(self.database_location_label)
+        backup_button = QPushButton("Create backup")
+        backup_button.clicked.connect(self.create_backup)
+        panel_layout.addWidget(backup_button, alignment=Qt.AlignmentFlag.AlignLeft)
+        restore_button = QPushButton("Restore from backup")
+        restore_button.clicked.connect(self.restore_backup)
+        panel_layout.addWidget(restore_button, alignment=Qt.AlignmentFlag.AlignLeft)
+        self.compact_layout_checkbox = QCheckBox("Use compact layout")
+        self.compact_layout_checkbox.setChecked(self.compact_mode)
+        self.compact_layout_checkbox.stateChanged.connect(self.set_compact_mode)
+        panel_layout.addWidget(
+            self.compact_layout_checkbox, alignment=Qt.AlignmentFlag.AlignLeft
+        )
+        panel_layout.addStretch()
+        layout.addWidget(panel, 1)
+        return page
+
+    def _build_notifications_page(self) -> QWidget:
+        page = QWidget()
+        layout = QVBoxLayout(page)
+        layout.setContentsMargins(0, 0, 0, 0)
+        description = QLabel(
+            "Choose how early to be reminded. Snooze or acknowledge delivered alerts here."
+        )
+        description.setObjectName("pageSubtitle")
+        layout.addWidget(description)
+        panel = QFrame()
+        panel.setObjectName("panel")
+        panel_layout = QVBoxLayout(panel)
+        panel_layout.setContentsMargins(14, 14, 14, 14)
+        controls = QHBoxLayout()
+        self.acknowledge_notification_button = QPushButton("Acknowledge")
+        self.acknowledge_notification_button.clicked.connect(
+            self.acknowledge_selected_notification
+        )
+        self.snooze_notification_button = QPushButton("Snooze 10 minutes")
+        self.snooze_notification_button.clicked.connect(
+            self.snooze_selected_notification
+        )
+        self.background_notifications_button = QPushButton()
+        self.background_notifications_button.clicked.connect(
+            self.toggle_background_notifications
+        )
+        controls.addWidget(self.acknowledge_notification_button)
+        controls.addWidget(self.snooze_notification_button)
+        controls.addWidget(QLabel("Lead time"))
+        self.notification_lead_time_input = QSpinBox()
+        self.notification_lead_time_input.setRange(0, 1440)
+        self.notification_lead_time_input.setSingleStep(5)
+        self.notification_lead_time_input.setSuffix(" min")
+        self.notification_lead_time_input.setValue(
+            self.notification_repository.lead_time_minutes()
+        )
+        controls.addWidget(self.notification_lead_time_input)
+        self.save_lead_time_button = QPushButton("Save")
+        self.save_lead_time_button.clicked.connect(self.save_notification_lead_time)
+        controls.addWidget(self.save_lead_time_button)
+        controls.addStretch()
+        controls.addWidget(self.background_notifications_button)
+        panel_layout.addLayout(controls)
+        self.notifications_table = QTableWidget(0, 5)
+        self.notifications_table.setHorizontalHeaderLabels(
+            ["Activity", "Account", "Scheduled", "Status", "Last delivered"]
+        )
+        self._configure_table(self.notifications_table)
+        self.notifications_table.horizontalHeader().setStretchLastSection(True)
+        self.notifications_empty = self._empty_state(
+            "No notifications scheduled",
+            "Add an activity to create a completion reminder.",
+        )
+        panel_layout.addWidget(self.notifications_empty)
+        panel_layout.addWidget(self.notifications_table)
+        layout.addWidget(panel, 1)
+        return page
+
     def _make_activity_table(self) -> QTableWidget:
         table = QTableWidget(0, 5)
         table.setHorizontalHeaderLabels(
-            ["Activity", "Account", "Type", "Completes", "Time left"]
+            ["Activity", "Account", "Type", "Completes", "Time left / status"]
         )
         self._configure_table(table)
         table.horizontalHeader().setStretchLastSection(True)
@@ -997,6 +1301,8 @@ class MainWindow(QMainWindow):
             "Resources",
             "Gathering",
             "Daily & events",
+            "Data & backups",
+            "Notifications",
         ]
         self.page_title.setText(titles[index])
         for button_index, button in enumerate(self.nav_buttons):
@@ -1039,9 +1345,21 @@ class MainWindow(QMainWindow):
             self.account_filter.setCurrentIndex(selected_index)
         self.account_filter.blockSignals(False)
         filter_id = self.account_filter.currentData()
+        status_filter = self.activity_status_filter.currentData()
+        activity_type = self.activity_type_filter.currentData()
+        timeline_rows = (
+            all_activities
+            if status_filter == "active"
+            else [
+                row
+                for row in self.activity_repository.list_all()
+                if row["status"] != "active"
+            ]
+        )
         filtered = [
-            row for row in all_activities
-            if filter_id is None or row["account_id"] == filter_id
+            row for row in timeline_rows
+            if (filter_id is None or row["account_id"] == filter_id)
+            and (activity_type is None or row["activity_type"] == activity_type)
         ]
         self._populate_activity_table(self.timeline_table, filtered, now)
         self.timeline_empty.setVisible(not filtered)
@@ -1049,6 +1367,8 @@ class MainWindow(QMainWindow):
         self._populate_accounts_table(accounts)
         self.accounts_empty.setVisible(not accounts)
         self.accounts_table.setVisible(bool(accounts))
+        if not accounts:
+            self.view_account_button.setEnabled(False)
         self._refresh_resource_filter(accounts)
         self._refresh_schedule_account_filter(accounts)
         self.add_activity_button.setEnabled(bool(accounts))
@@ -1056,7 +1376,15 @@ class MainWindow(QMainWindow):
         self.plan_allocation_button.setEnabled(
             any(account["account_type"] != AccountType.RESOURCE_BANK.value for account in accounts)
         )
-        self.complete_button.setEnabled(self.pages.currentIndex() == 1)
+        active_timeline = (
+            self.pages.currentIndex() == 1
+            and self.activity_status_filter.currentData() == "active"
+        )
+        self.complete_button.setEnabled(active_timeline)
+        self.edit_activity_button.setEnabled(active_timeline)
+        self.cancel_activity_button.setEnabled(
+            active_timeline
+        )
         self.complete_task_button.setEnabled(self.pages.currentIndex() == 5)
         gathering_resource_value = self.gathering_filter.currentData()
         self._populate_gathering_table(
@@ -1074,6 +1402,13 @@ class MainWindow(QMainWindow):
                 if event["account_id"] == selected_schedule_account
             ]
         self._populate_events(event_rows, now)
+        notifications = self.notification_repository.list_recent()
+        self._populate_notifications(notifications)
+        self.background_notifications_button.setText(
+            "Disable background reminders"
+            if self._background_notifications_enabled()
+            else "Enable background reminders"
+        )
         if not accounts:
             self.dashboard_table.setRowCount(0)
             self.resources_table.setRowCount(0)
@@ -1157,13 +1492,23 @@ class MainWindow(QMainWindow):
         for row_index, activity in enumerate(activities):
             completion = datetime.fromisoformat(activity["expected_completion"])
             remaining = calculate_remaining(completion, now)
-            is_overdue = remaining.total_seconds() <= 0
+            status = activity["status"]
+            is_overdue = status == "active" and remaining.total_seconds() <= 0
+            time_or_status = (
+                "Completed"
+                if status == "completed"
+                else "Cancelled"
+                if status == "cancelled"
+                else "Overdue"
+                if is_overdue
+                else self._format_duration(remaining.total_seconds())
+            )
             values = [
                 activity["activity_name"],
                 activity["account_name"],
                 ACTIVITY_LABELS.get(ActivityType(activity["activity_type"]), "Activity"),
                 completion.astimezone().strftime("%b %d, %I:%M %p"),
-                "Overdue" if is_overdue else self._format_duration(remaining.total_seconds()),
+                time_or_status,
             ]
             for column, value in enumerate(values):
                 item = QTableWidgetItem(value)
@@ -1188,7 +1533,10 @@ class MainWindow(QMainWindow):
                 account["parent_name"] or "—",
             ]
             for column, value in enumerate(values):
-                self.accounts_table.setItem(row_index, column, QTableWidgetItem(value))
+                item = QTableWidgetItem(value)
+                if column == 0:
+                    item.setData(Qt.ItemDataRole.UserRole, account["id"])
+                self.accounts_table.setItem(row_index, column, item)
         self.accounts_table.resizeColumnsToContents()
 
     def _populate_gathering_table(
@@ -1291,6 +1639,33 @@ class MainWindow(QMainWindow):
         self.events_table.setVisible(bool(events))
         self.events_table.resizeColumnsToContents()
 
+    def _populate_notifications(self, notifications: list[sqlite3.Row]) -> None:
+        self.notifications_table.setRowCount(len(notifications))
+        for row_index, notification in enumerate(notifications):
+            scheduled = datetime.fromisoformat(notification["scheduled_at"])
+            delivered_at = notification["delivered_at"]
+            values = [
+                notification["activity_name"],
+                notification["account_name"],
+                scheduled.astimezone().strftime("%b %d, %I:%M %p"),
+                notification["status"].title(),
+                (
+                    datetime.fromisoformat(delivered_at)
+                    .astimezone()
+                    .strftime("%b %d, %I:%M %p")
+                    if delivered_at
+                    else "—"
+                ),
+            ]
+            for column, value in enumerate(values):
+                item = QTableWidgetItem(value)
+                if column == 0:
+                    item.setData(Qt.ItemDataRole.UserRole, notification["id"])
+                self.notifications_table.setItem(row_index, column, item)
+        self.notifications_empty.setVisible(not notifications)
+        self.notifications_table.setVisible(bool(notifications))
+        self.notifications_table.resizeColumnsToContents()
+
     @staticmethod
     def _format_duration(seconds: float) -> str:
         total_minutes = max(0, math.ceil(seconds / 60))
@@ -1315,6 +1690,45 @@ class MainWindow(QMainWindow):
         except (ValidationError, sqlite3.Error, ValueError) as error:
             QMessageBox.warning(self, "Couldn't add account", str(error))
 
+    def view_selected_account(self) -> None:
+        selected = self.accounts_table.selectedItems()
+        if not selected:
+            QMessageBox.information(
+                self, "Select an account", "Choose an account to view its details."
+            )
+            return
+        account_id = self.accounts_table.item(selected[0].row(), 0).data(
+            Qt.ItemDataRole.UserRole
+        )
+        try:
+            account = next(
+                item
+                for item in self.account_repository.list_all()
+                if item["id"] == account_id
+            )
+            activities = [
+                item
+                for item in self.activity_repository.list_active()
+                if item["account_id"] == account_id
+            ]
+            resources = self.resource_repository.list_for_account(account_id)
+            daily_tasks = self.daily_task_repository.list_all(account_id)
+            events = [
+                item
+                for item in self.event_repository.list_all()
+                if item["account_id"] == account_id
+            ]
+            AccountDetailsDialog(
+                account,
+                resources,
+                activities,
+                daily_tasks,
+                events,
+                self,
+            ).exec()
+        except (StopIteration, sqlite3.Error, ValueError) as error:
+            QMessageBox.warning(self, "Couldn't load account details", str(error))
+
     def add_activity(self) -> None:
         accounts = self.account_repository.list_all()
         if not accounts:
@@ -1334,8 +1748,32 @@ class MainWindow(QMainWindow):
                 raise ValueError("Enter an activity name.")
             self.activity_repository.create(activity)
             self.refresh()
+            self._notification_schedule_changed()
         except (ValidationError, sqlite3.Error, ValueError) as error:
             QMessageBox.warning(self, "Couldn't add activity", str(error))
+
+    def edit_selected_activity(self) -> None:
+        selected = self.timeline_table.selectedItems()
+        if not selected:
+            QMessageBox.information(self, "Select an activity", "Choose a timer to edit.")
+            return
+        activity_id = self.timeline_table.item(selected[0].row(), 0).data(
+            Qt.ItemDataRole.UserRole
+        )
+        try:
+            existing = self.activity_repository.get(activity_id)
+            dialog = ActivityDialog(
+                self.account_repository.list_all(),
+                self,
+                existing_activity=existing,
+            )
+            if dialog.exec() != QDialog.DialogCode.Accepted:
+                return
+            self.activity_repository.update(activity_id, dialog.activity())
+            self.refresh()
+            self._notification_schedule_changed()
+        except (ValidationError, sqlite3.Error, ValueError) as error:
+            QMessageBox.warning(self, "Couldn't edit activity", str(error))
 
     def update_resource_balance(self) -> None:
         accounts = self.account_repository.list_all()
@@ -1402,6 +1840,51 @@ class MainWindow(QMainWindow):
         except (ValidationError, sqlite3.Error, ValueError) as error:
             QMessageBox.warning(self, "Couldn't add event", str(error))
 
+    def create_backup(self) -> None:
+        default_name = f"lm-companion-{datetime.now():%Y%m%d-%H%M}.sqlite"
+        destination, _ = QFileDialog.getSaveFileName(
+            self,
+            "Save database backup",
+            str(Path.home() / default_name),
+            "SQLite database (*.sqlite *.db)",
+        )
+        if not destination:
+            return
+        try:
+            backup_database(self.connection, destination)
+            QMessageBox.information(self, "Backup created", "Your local backup was saved.")
+        except (OSError, sqlite3.Error, ValueError) as error:
+            QMessageBox.warning(self, "Couldn't create backup", str(error))
+
+    def restore_backup(self) -> None:
+        source, _ = QFileDialog.getOpenFileName(
+            self,
+            "Choose database backup",
+            str(Path.home()),
+            "SQLite database (*.sqlite *.db)",
+        )
+        if not source:
+            return
+        answer = QMessageBox.question(
+            self,
+            "Restore database backup",
+            "Restoring replaces the current local data. Continue?",
+            QMessageBox.StandardButton.Yes | QMessageBox.StandardButton.No,
+            QMessageBox.StandardButton.No,
+        )
+        if answer != QMessageBox.StandardButton.Yes:
+            return
+        try:
+            restore_database(self.connection, source)
+            self.notification_lead_time_input.setValue(
+                self.notification_repository.lead_time_minutes()
+            )
+            self.refresh()
+            self._notification_schedule_changed(sync_when_disabled=True)
+            QMessageBox.information(self, "Backup restored", "Local data was restored.")
+        except (OSError, sqlite3.Error, ValueError) as error:
+            QMessageBox.warning(self, "Couldn't restore backup", str(error))
+
     def mark_selected_complete(self) -> None:
         selected = self.timeline_table.selectedItems()
         if not selected:
@@ -1413,8 +1896,24 @@ class MainWindow(QMainWindow):
         try:
             self.activity_repository.mark_completed(activity_id)
             self.refresh()
+            self._notification_schedule_changed()
         except (ValueError, sqlite3.Error) as error:
             QMessageBox.warning(self, "Couldn't update activity", str(error))
+
+    def cancel_selected_activity(self) -> None:
+        selected = self.timeline_table.selectedItems()
+        if not selected:
+            QMessageBox.information(self, "Select an activity", "Choose a timer to cancel.")
+            return
+        activity_id = self.timeline_table.item(selected[0].row(), 0).data(
+            Qt.ItemDataRole.UserRole
+        )
+        try:
+            self.activity_repository.cancel(activity_id)
+            self.refresh()
+            self._notification_schedule_changed()
+        except (ValueError, sqlite3.Error) as error:
+            QMessageBox.warning(self, "Couldn't cancel activity", str(error))
 
     def mark_selected_task_complete(self) -> None:
         selected = self.daily_tasks_table.selectedItems()
@@ -1436,8 +1935,185 @@ class MainWindow(QMainWindow):
         except (sqlite3.Error, ValueError) as error:
             QMessageBox.warning(self, "Couldn't update task", str(error))
 
+    def _background_notifications_enabled(self) -> bool:
+        row = self.connection.execute(
+            "SELECT value FROM settings WHERE key = 'background_notifications_enabled'"
+        ).fetchone()
+        return row is not None and row[0] == "1"
+
+    def save_notification_lead_time(self) -> None:
+        try:
+            self.notification_repository.set_lead_time_minutes(
+                self.notification_lead_time_input.value()
+            )
+            self._notification_schedule_changed()
+            self.refresh()
+            self.statusBar().showMessage("Notification lead time saved", 5000)
+        except (sqlite3.Error, ValueError) as error:
+            QMessageBox.warning(self, "Couldn't save notification preference", str(error))
+
+    def set_compact_mode(self, state: int) -> None:
+        self.compact_mode = state == Qt.CheckState.Checked.value
+        self.connection.execute(
+            """
+            INSERT INTO settings (key, value)
+            VALUES ('compact_mode', ?)
+            ON CONFLICT(key) DO UPDATE SET value = excluded.value
+            """,
+            ("1" if self.compact_mode else "0",),
+        )
+        self.connection.commit()
+        self._apply_compact_mode()
+
+    def _apply_compact_mode(self) -> None:
+        if self.compact_mode:
+            self.content_layout.setContentsMargins(20, 14, 20, 16)
+            self.content_layout.setSpacing(10)
+            self.setMinimumSize(860, 560)
+            table_height = 220
+        else:
+            self.content_layout.setContentsMargins(32, 24, 32, 28)
+            self.content_layout.setSpacing(18)
+            self.setMinimumSize(980, 650)
+            table_height = 300
+        for table in self.findChildren(QTableWidget):
+            table.setMinimumHeight(table_height)
+
+    def _update_notification_schedule(self) -> None:
+        next_due = self.notification_repository.next_due_at()
+        if next_due is None:
+            self.notification_timer.stop()
+            return
+        milliseconds = int(
+            (next_due.astimezone(timezone.utc) - datetime.now(timezone.utc)).total_seconds()
+            * 1000
+        )
+        self.notification_timer.start(max(0, min(milliseconds, 2_147_000_000)))
+
+    def _sync_task_scheduler(self) -> None:
+        next_due = self.notification_repository.next_due_at()
+        if self._background_notifications_enabled() and next_due is not None:
+            self.task_scheduler.schedule(next_due)
+        else:
+            self.task_scheduler.clear()
+
+    def _notification_schedule_changed(
+        self, *, sync_when_disabled: bool = False
+    ) -> None:
+        self._update_notification_schedule()
+        if self._background_notifications_enabled() or sync_when_disabled:
+            try:
+                self._sync_task_scheduler()
+            except (OSError, RuntimeError, subprocess.TimeoutExpired) as error:
+                self.statusBar().showMessage(
+                    f"Background notification schedule failed: {error}", 15000
+                )
+
+    def deliver_due_notifications(self) -> None:
+        due = self.notification_repository.deliver_due()
+        if due:
+            message = "\n".join(
+                f"{item['account_name']}: {item['activity_name']}" for item in due
+            )
+            if QSystemTrayIcon.isSystemTrayAvailable():
+                self.tray_icon.showMessage(
+                    "Lords Mobile Companion",
+                    message,
+                    QSystemTrayIcon.MessageIcon.Information,
+                    10000,
+                )
+            else:
+                self.statusBar().showMessage(
+                    f"Activity reminder: {message.replace(chr(10), '; ')}", 30000
+                )
+            self.refresh()
+            if self._background_notifications_enabled():
+                try:
+                    self._sync_task_scheduler()
+                except (OSError, RuntimeError, subprocess.TimeoutExpired) as error:
+                    self.statusBar().showMessage(
+                        f"Background notification schedule failed: {error}", 15000
+                    )
+        self._update_notification_schedule()
+
+    def toggle_background_notifications(self) -> None:
+        enabled = not self._background_notifications_enabled()
+        self.connection.execute(
+            """
+            INSERT INTO settings (key, value)
+            VALUES ('background_notifications_enabled', ?)
+            ON CONFLICT(key) DO UPDATE SET value = excluded.value
+            """,
+            ("1" if enabled else "0",),
+        )
+        self.connection.commit()
+        try:
+            self._sync_task_scheduler()
+        except (OSError, RuntimeError, subprocess.TimeoutExpired) as error:
+            self.connection.execute(
+                """
+                INSERT INTO settings (key, value)
+                VALUES ('background_notifications_enabled', ?)
+                ON CONFLICT(key) DO UPDATE SET value = excluded.value
+                """,
+                ("0" if enabled else "1",),
+            )
+            self.connection.commit()
+            self.refresh()
+            QMessageBox.warning(self, "Couldn't update background reminders", str(error))
+            return
+        self.refresh()
+
+    def acknowledge_selected_notification(self) -> None:
+        selected = self.notifications_table.selectedItems()
+        if not selected:
+            QMessageBox.information(
+                self, "Select a notification", "Choose a delivered notification to acknowledge."
+            )
+            return
+        notification_id = self.notifications_table.item(selected[0].row(), 0).data(
+            Qt.ItemDataRole.UserRole
+        )
+        try:
+            changed = self.notification_repository.acknowledge(notification_id)
+            self.refresh()
+            self._notification_schedule_changed()
+            if not changed:
+                QMessageBox.information(
+                    self,
+                    "Notification not delivered",
+                    "Only delivered notifications can be acknowledged.",
+                )
+        except sqlite3.Error as error:
+            QMessageBox.warning(self, "Couldn't acknowledge notification", str(error))
+
+    def snooze_selected_notification(self) -> None:
+        selected = self.notifications_table.selectedItems()
+        if not selected:
+            QMessageBox.information(
+                self, "Select a notification", "Choose a delivered notification to snooze."
+            )
+            return
+        notification_id = self.notifications_table.item(selected[0].row(), 0).data(
+            Qt.ItemDataRole.UserRole
+        )
+        try:
+            changed = self.notification_repository.snooze(notification_id, 10 * 60)
+            self.refresh()
+            self._notification_schedule_changed()
+            if not changed:
+                QMessageBox.information(
+                    self,
+                    "Notification not delivered",
+                    "Only delivered notifications can be snoozed.",
+                )
+        except (sqlite3.Error, ValueError) as error:
+            QMessageBox.warning(self, "Couldn't snooze notification", str(error))
+
     def closeEvent(self, event: QCloseEvent) -> None:
         self.refresh_timer.stop()
+        self.notification_timer.stop()
+        self.tray_icon.hide()
         self.connection.close()
         super().closeEvent(event)
 

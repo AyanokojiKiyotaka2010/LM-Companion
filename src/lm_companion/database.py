@@ -1,5 +1,7 @@
+import os
 import sqlite3
-from datetime import datetime, timezone
+import tempfile
+from datetime import datetime, timedelta, timezone
 from pathlib import Path
 
 from lm_companion.models import (
@@ -11,7 +13,17 @@ from lm_companion.models import (
 )
 
 
-SCHEMA_VERSION = 3
+SCHEMA_VERSION = 4
+
+
+def _notification_lead_time_minutes(connection: sqlite3.Connection) -> int:
+    row = connection.execute(
+        "SELECT value FROM settings WHERE key = 'notification_lead_time_minutes'"
+    ).fetchone()
+    minutes = int(row[0]) if row else 0
+    if not 0 <= minutes <= 1440:
+        raise ValueError("Notification lead time must be between 0 and 1440 minutes")
+    return minutes
 
 
 def connect_database(database_path: str | Path) -> sqlite3.Connection:
@@ -125,6 +137,29 @@ def initialize_database(connection: sqlite3.Connection) -> None:
         CREATE INDEX IF NOT EXISTS idx_events_start_end
             ON events(start_time, end_time);
 
+        CREATE TABLE IF NOT EXISTS notifications (
+            id INTEGER PRIMARY KEY,
+            account_id INTEGER NOT NULL REFERENCES accounts(id),
+            activity_id INTEGER NOT NULL REFERENCES activities(id),
+            notification_type TEXT NOT NULL,
+            scheduled_at DATETIME NOT NULL,
+            delivered_at DATETIME,
+            acknowledged_at DATETIME,
+            snoozed_until DATETIME,
+            status TEXT NOT NULL DEFAULT 'scheduled'
+                CHECK(status IN ('scheduled', 'delivered', 'snoozed', 'acknowledged', 'cancelled')),
+            UNIQUE(activity_id, notification_type)
+        );
+        CREATE INDEX IF NOT EXISTS idx_notifications_due
+            ON notifications(status, scheduled_at);
+
+        INSERT OR IGNORE INTO notifications (
+            account_id, activity_id, notification_type, scheduled_at, status
+        )
+        SELECT account_id, id, 'completion', expected_completion, 'scheduled'
+        FROM activities
+        WHERE status = 'active';
+
         """
     )
     connection.execute(
@@ -132,6 +167,78 @@ def initialize_database(connection: sqlite3.Connection) -> None:
         (SCHEMA_VERSION,),
     )
     connection.commit()
+
+
+def _validate_database_backup(connection: sqlite3.Connection) -> None:
+    integrity = connection.execute("PRAGMA integrity_check").fetchone()
+    if integrity is None or integrity[0] != "ok":
+        raise ValueError("Selected backup failed SQLite integrity validation")
+
+    tables = {
+        row[0]
+        for row in connection.execute(
+            "SELECT name FROM sqlite_master WHERE type = 'table'"
+        )
+    }
+    if not {"schema_migrations", "accounts", "activities"}.issubset(tables):
+        raise ValueError("Selected file is not an LM Companion database backup")
+    if connection.execute("PRAGMA foreign_key_check").fetchone() is not None:
+        raise ValueError("Selected backup contains invalid account or activity references")
+
+    version = connection.execute(
+        "SELECT MAX(version) FROM schema_migrations"
+    ).fetchone()[0]
+    if version is None or version > SCHEMA_VERSION:
+        raise ValueError("Backup schema version is missing or newer than this application")
+
+
+def backup_database(
+    connection: sqlite3.Connection,
+    destination: str | Path,
+) -> Path:
+    destination_path = Path(destination).resolve()
+    active_path = Path(connection.execute("PRAGMA database_list").fetchone()[2]).resolve()
+    if destination_path == active_path:
+        raise ValueError("Backup destination must be different from the active database")
+    destination_path.parent.mkdir(parents=True, exist_ok=True)
+    descriptor, temporary_name = tempfile.mkstemp(
+        prefix=f"{destination_path.name}.",
+        suffix=".tmp",
+        dir=destination_path.parent,
+    )
+    os.close(descriptor)
+    temporary_path = Path(temporary_name)
+    try:
+        target = sqlite3.connect(temporary_path)
+        try:
+            connection.backup(target)
+        finally:
+            target.close()
+        os.replace(temporary_path, destination_path)
+    finally:
+        if temporary_path.exists():
+            temporary_path.unlink()
+    return destination_path
+
+
+def restore_database(
+    connection: sqlite3.Connection,
+    source: str | Path,
+) -> None:
+    source_path = Path(source).resolve()
+    active_path = Path(connection.execute("PRAGMA database_list").fetchone()[2]).resolve()
+    if source_path == active_path:
+        raise ValueError("Choose a backup file, not the database currently in use")
+    if not source_path.is_file():
+        raise FileNotFoundError(source_path)
+
+    backup = sqlite3.connect(source_path)
+    try:
+        _validate_database_backup(backup)
+        backup.backup(connection)
+    finally:
+        backup.close()
+    initialize_database(connection)
 
 
 class AccountRepository:
@@ -183,6 +290,9 @@ class ActivityRepository:
         expected_completion = calculate_completion(
             start_time, activity.expected_duration_seconds
         )
+        notification_time = expected_completion - timedelta(
+            minutes=_notification_lead_time_minutes(self.connection)
+        )
         with self.connection:
             cursor = self.connection.execute(
                 """
@@ -222,7 +332,113 @@ class ActivityRepository:
                         details.return_travel_seconds,
                     ),
                 )
+            if activity.status.value == "active":
+                self.connection.execute(
+                    """
+                    INSERT INTO notifications (
+                        account_id, activity_id, notification_type, scheduled_at
+                    ) VALUES (?, ?, 'completion', ?)
+                    """,
+                    (
+                        activity.account_id,
+                        cursor.lastrowid,
+                        notification_time.isoformat(),
+                    ),
+                )
         return int(cursor.lastrowid)
+
+    def get(self, activity_id: int) -> sqlite3.Row:
+        self.connection.row_factory = sqlite3.Row
+        row = self.connection.execute(
+            """
+            SELECT activities.*, accounts.name AS account_name,
+                gathering_details.resource_type, gathering_details.tile_level,
+                gathering_details.expected_quantity,
+                gathering_details.outbound_travel_seconds,
+                gathering_details.gathering_duration_seconds,
+                gathering_details.return_travel_seconds
+            FROM activities
+            JOIN accounts ON accounts.id = activities.account_id
+            LEFT JOIN gathering_details ON gathering_details.activity_id = activities.id
+            WHERE activities.id = ?
+            """,
+            (activity_id,),
+        ).fetchone()
+        if row is None:
+            raise ValueError("Activity was not found")
+        return row
+
+    def update(self, activity_id: int, activity: ActivityCreate) -> None:
+        if activity.status.value != "active":
+            raise ValueError("Only active activities can be edited")
+        start_time = activity.start_time.astimezone(timezone.utc)
+        expected_completion = start_time + timedelta(
+            seconds=activity.expected_duration_seconds
+        )
+        notification_time = expected_completion - timedelta(
+            minutes=_notification_lead_time_minutes(self.connection)
+        )
+        with self.connection:
+            cursor = self.connection.execute(
+                """
+                UPDATE activities
+                SET account_id = ?, activity_type = ?, activity_name = ?,
+                    start_time = ?, expected_duration_seconds = ?,
+                    expected_completion = ?, notes = ?, updated_at = CURRENT_TIMESTAMP
+                WHERE id = ? AND status = 'active'
+                """,
+                (
+                    activity.account_id,
+                    activity.activity_type.value,
+                    activity.activity_name,
+                    start_time.isoformat(),
+                    activity.expected_duration_seconds,
+                    expected_completion.isoformat(),
+                    activity.notes,
+                    activity_id,
+                ),
+            )
+            if cursor.rowcount == 0:
+                raise ValueError("Activity was not found or is no longer active")
+            self.connection.execute(
+                "DELETE FROM gathering_details WHERE activity_id = ?",
+                (activity_id,),
+            )
+            if activity.gathering_details is not None:
+                details = activity.gathering_details
+                self.connection.execute(
+                    """
+                    INSERT INTO gathering_details (
+                        activity_id, resource_type, tile_level, expected_quantity,
+                        outbound_travel_seconds, gathering_duration_seconds,
+                        return_travel_seconds
+                    ) VALUES (?, ?, ?, ?, ?, ?, ?)
+                    """,
+                    (
+                        activity_id,
+                        details.resource_type.value,
+                        details.tile_level,
+                        details.expected_quantity,
+                        details.outbound_travel_seconds,
+                        details.gathering_duration_seconds,
+                        details.return_travel_seconds,
+                    ),
+                )
+            self.connection.execute(
+                """
+                INSERT INTO notifications (
+                    account_id, activity_id, notification_type, scheduled_at
+                ) VALUES (?, ?, 'completion', ?)
+                ON CONFLICT(activity_id, notification_type) DO UPDATE SET
+                    account_id = excluded.account_id,
+                    scheduled_at = excluded.scheduled_at,
+                    status = 'scheduled',
+                    delivered_at = NULL,
+                    acknowledged_at = NULL,
+                    snoozed_until = NULL
+                """,
+                (activity.account_id, activity_id, notification_time.isoformat()),
+            )
 
     def list_active(self) -> list[sqlite3.Row]:
         self.connection.row_factory = sqlite3.Row
@@ -250,17 +466,44 @@ class ActivityRepository:
         ).fetchall()
 
     def mark_completed(self, activity_id: int) -> None:
-        cursor = self.connection.execute(
-            """
-            UPDATE activities
-            SET status = 'completed', updated_at = CURRENT_TIMESTAMP
-            WHERE id = ? AND status = 'active'
-            """,
-            (activity_id,),
-        )
-        if cursor.rowcount == 0:
-            raise ValueError("Activity was not found or is no longer active")
-        self.connection.commit()
+        with self.connection:
+            cursor = self.connection.execute(
+                """
+                UPDATE activities
+                SET status = 'completed', updated_at = CURRENT_TIMESTAMP
+                WHERE id = ? AND status = 'active'
+                """,
+                (activity_id,),
+            )
+            if cursor.rowcount == 0:
+                raise ValueError("Activity was not found or is no longer active")
+            self.connection.execute(
+                """
+                UPDATE notifications SET status = 'cancelled'
+                WHERE activity_id = ? AND status IN ('scheduled', 'snoozed')
+                """,
+                (activity_id,),
+            )
+
+    def cancel(self, activity_id: int) -> None:
+        with self.connection:
+            cursor = self.connection.execute(
+                """
+                UPDATE activities
+                SET status = 'cancelled', updated_at = CURRENT_TIMESTAMP
+                WHERE id = ? AND status = 'active'
+                """,
+                (activity_id,),
+            )
+            if cursor.rowcount == 0:
+                raise ValueError("Activity was not found or is no longer active")
+            self.connection.execute(
+                """
+                UPDATE notifications SET status = 'cancelled'
+                WHERE activity_id = ? AND status IN ('scheduled', 'snoozed')
+                """,
+                (activity_id,),
+            )
 
     def list_gathering_active(self) -> list[sqlite3.Row]:
         self.connection.row_factory = sqlite3.Row
@@ -373,6 +616,149 @@ class EventRepository:
             ORDER BY events.start_time
             """
         ).fetchall()
+
+
+class NotificationRepository:
+    def __init__(self, connection: sqlite3.Connection) -> None:
+        self.connection = connection
+
+    def lead_time_minutes(self) -> int:
+        return _notification_lead_time_minutes(self.connection)
+
+    def set_lead_time_minutes(self, minutes: int) -> None:
+        if not 0 <= minutes <= 1440:
+            raise ValueError("Notification lead time must be between 0 and 1440 minutes")
+        with self.connection:
+            self.connection.execute(
+                """
+                INSERT INTO settings (key, value)
+                VALUES ('notification_lead_time_minutes', ?)
+                ON CONFLICT(key) DO UPDATE SET value = excluded.value
+                """,
+                (str(minutes),),
+            )
+            pending = self.connection.execute(
+                """
+                SELECT notifications.id, activities.expected_completion
+                FROM notifications
+                JOIN activities ON activities.id = notifications.activity_id
+                WHERE activities.status = 'active'
+                    AND notifications.status IN ('scheduled', 'snoozed')
+                """
+            ).fetchall()
+            for notification_id, expected_completion in pending:
+                scheduled_at = datetime.fromisoformat(
+                    expected_completion
+                ) - timedelta(minutes=minutes)
+                self.connection.execute(
+                    """
+                    UPDATE notifications
+                    SET scheduled_at = ?, status = 'scheduled', snoozed_until = NULL
+                    WHERE id = ?
+                    """,
+                    (scheduled_at.isoformat(), notification_id),
+                )
+
+    def next_due_at(self) -> datetime | None:
+        row = self.connection.execute(
+            """
+            SELECT MIN(
+                CASE WHEN notifications.status = 'snoozed'
+                    THEN notifications.snoozed_until
+                    ELSE notifications.scheduled_at
+                END
+            )
+            FROM notifications
+            JOIN activities ON activities.id = notifications.activity_id
+            WHERE notifications.status IN ('scheduled', 'snoozed')
+                AND activities.status = 'active'
+            """
+        ).fetchone()
+        return datetime.fromisoformat(row[0]) if row and row[0] else None
+
+    def deliver_due(self, now: datetime | None = None) -> list[sqlite3.Row]:
+        due_at = (now or datetime.now(timezone.utc)).astimezone(timezone.utc).isoformat()
+        self.connection.row_factory = sqlite3.Row
+        with self.connection:
+            rows = self.connection.execute(
+                """
+                SELECT notifications.*, accounts.name AS account_name,
+                    activities.activity_name
+                FROM notifications
+                JOIN accounts ON accounts.id = notifications.account_id
+                JOIN activities ON activities.id = notifications.activity_id
+                WHERE notifications.status IN ('scheduled', 'snoozed')
+                    AND activities.status = 'active'
+                    AND CASE
+                        WHEN notifications.status = 'snoozed'
+                            THEN notifications.snoozed_until
+                        ELSE notifications.scheduled_at
+                    END <= ?
+                ORDER BY notifications.scheduled_at
+                """,
+                (due_at,),
+            ).fetchall()
+            if rows:
+                ids = [row["id"] for row in rows]
+                placeholders = ",".join("?" for _ in ids)
+                self.connection.execute(
+                    f"""
+                    UPDATE notifications
+                    SET status = 'delivered', delivered_at = ?, snoozed_until = NULL
+                    WHERE id IN ({placeholders})
+                    """,
+                    (due_at, *ids),
+                )
+        return rows
+
+    def list_recent(self, limit: int = 100) -> list[sqlite3.Row]:
+        self.connection.row_factory = sqlite3.Row
+        return self.connection.execute(
+            """
+            SELECT notifications.*, accounts.name AS account_name,
+                activities.activity_name
+            FROM notifications
+            JOIN accounts ON accounts.id = notifications.account_id
+            JOIN activities ON activities.id = notifications.activity_id
+            ORDER BY
+                CASE notifications.status
+                    WHEN 'scheduled' THEN 0
+                    WHEN 'snoozed' THEN 1
+                    ELSE 2
+                END,
+                COALESCE(notifications.snoozed_until, notifications.scheduled_at),
+                notifications.id DESC
+            LIMIT ?
+            """,
+            (limit,),
+        ).fetchall()
+
+    def acknowledge(self, notification_id: int) -> bool:
+        cursor = self.connection.execute(
+            """
+            UPDATE notifications
+            SET status = 'acknowledged', acknowledged_at = ?
+            WHERE id = ? AND status = 'delivered'
+            """,
+            (datetime.now(timezone.utc).isoformat(), notification_id),
+        )
+        self.connection.commit()
+        return cursor.rowcount > 0
+
+    def snooze(self, notification_id: int, duration_seconds: int) -> bool:
+        if duration_seconds <= 0:
+            raise ValueError("Snooze duration must be greater than zero")
+        until = datetime.now(timezone.utc) + timedelta(seconds=duration_seconds)
+        cursor = self.connection.execute(
+            """
+            UPDATE notifications
+            SET status = 'snoozed', snoozed_until = ?
+            WHERE id = ? AND status = 'delivered'
+            """,
+            (until.isoformat(), notification_id),
+        )
+        self.connection.commit()
+        return cursor.rowcount > 0
 
 
 class ResourceRepository:
